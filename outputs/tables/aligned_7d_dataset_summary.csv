@@ -1,0 +1,14 @@
+metric,value
+horizon_days,7.0
+random_state,42.0
+target_positive_rate_requested,0.1
+training_rows_original,40320.0
+training_rows_aligned,35524.0
+unique_span_components_aligned,10080.0
+failed_assets,3505.0
+assets_with_positive_rows,3505.0
+positive_rows_7d,3547.0
+positive_rate_7d,0.09984799009120594
+post_failure_snapshots_remaining,0.0
+positive_rows_not_within_7d,0.0
+negative_rows_with_failure_within_7d,0.0

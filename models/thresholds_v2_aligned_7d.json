@@ -1,0 +1,5 @@
+{
+  "RandomForest": 0.49,
+  "XGBoost": 0.47000000000000003,
+  "LightGBM": 0.5
+}

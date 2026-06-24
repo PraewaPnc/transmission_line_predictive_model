@@ -26,6 +26,7 @@ import pandas as pd
 
 DATA_DIR = Path(__file__).parent.parent / "data"
 FORECAST_PATH = DATA_DIR / "weather_forecast_72hr.csv"
+FORECAST_ALTERNATE_PATHS = [DATA_DIR / "weather_forecast_72h.csv"]
 OUTPUT_PATH = DATA_DIR / "weather_aggregated.csv"
 TRANSMISSION_PATH = DATA_DIR / "transmission_line_maintenance_data.csv"
 TRAINING_PATH = DATA_DIR / "training_dataset.csv"
@@ -89,6 +90,24 @@ def load_forecast(path: Path = FORECAST_PATH) -> pd.DataFrame:
         Raw hourly forecast DataFrame (one row per forecast hour).
     """
     return pd.read_csv(path)
+
+
+def resolve_forecast_path(path: Path = FORECAST_PATH) -> Path | None:
+    """Find the raw forecast CSV, accepting the documented and local filenames.
+
+    Args:
+        path: Preferred raw forecast path.
+
+    Returns:
+        Existing raw forecast path, or None if no raw forecast file is present.
+    """
+    if path.exists():
+        return path
+    if path == FORECAST_PATH:
+        for alternate in FORECAST_ALTERNATE_PATHS:
+            if alternate.exists():
+                return alternate
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +302,10 @@ def run(
 ) -> pd.DataFrame:
     """Load → aggregate → save the weather forecast features.
 
+    If the raw hourly forecast is unavailable but the aggregated weather file
+    already exists, reuse the aggregated file so the downstream ML workflow can
+    still be reproduced from the checked-in artifacts.
+
     Args:
         path: Path to the raw hourly forecast CSV.
         output: Destination CSV path for the aggregated result.
@@ -291,17 +314,54 @@ def run(
     Returns:
         The aggregated DataFrame.
     """
-    raw = load_forecast(path)
-    agg = aggregate_forecast(raw)
-    save_aggregated(agg, output)
+    resolved = resolve_forecast_path(path)
+    if resolved is not None:
+        raw = load_forecast(resolved)
+        agg = aggregate_forecast(raw)
+        save_aggregated(agg, output)
+        source_msg = f"Aggregated weather features saved to {output} from {resolved.name}"
+    elif output.exists():
+        agg = pd.read_csv(output)
+        source_msg = (
+            f"Raw forecast file not found; reused existing aggregated weather "
+            f"features from {output}"
+        )
+    else:
+        searched = [str(path), *(str(p) for p in FORECAST_ALTERNATE_PATHS)]
+        raise FileNotFoundError(
+            "No raw or aggregated weather data found. Looked for raw files: "
+            + ", ".join(searched)
+            + f"; aggregated file: {output}"
+        )
 
     if verbose:
-        print(f"Aggregated weather features saved to {output}")
+        print(source_msg)
         print(f"Shape: {agg.shape}")
         print(agg.head().to_string())
 
     return agg
 
 
+def run_pipeline(
+    forecast_path: Path = FORECAST_PATH,
+    weather_output: Path = OUTPUT_PATH,
+    training_output: Path = TRAINING_PATH,
+    verbose: bool = True,
+) -> pd.DataFrame:
+    """Build weather features if needed, then rebuild the labelled ML dataset.
+
+    Args:
+        forecast_path: Preferred raw hourly forecast CSV path.
+        weather_output: Aggregated weather feature output path.
+        training_output: Labelled training dataset output path.
+        verbose: Print short progress summaries.
+
+    Returns:
+        Labelled training DataFrame.
+    """
+    run(path=forecast_path, output=weather_output, verbose=verbose)
+    return run_labels(weather_path=weather_output, output=training_output, verbose=verbose)
+
+
 if __name__ == "__main__":
-    run()
+    run_pipeline()

@@ -12,3 +12,4 @@ venv/
 # Trained model artifacts are tracked (compressed; rf_model.pkl ~36 MB).
 # Raw 72-hr forecast stays ignored (483,840 rows, regenerated upstream).
 data/weather_forecast_72hr.csv
+data/weather_forecast_72h.csv

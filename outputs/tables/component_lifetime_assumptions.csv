@@ -1,0 +1,7 @@
+component,min_years,mode_years,max_years
+Conductor,40,60,80
+Damper,15,22,30
+Spacer,20,30,40
+Insulator,30,50,80
+Fittings,25,38,50
+Arrester,10,15,20

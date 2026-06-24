@@ -184,6 +184,28 @@
 
 **ข้อสังเกต:** **ฟ้าผ่า (lightning)** เป็นสาเหตุหลักของอุปกรณ์ความเสี่ยงสูงสุด 2 ชนิด (Arrester, Insulator) สอดคล้องกับบทบาทป้องกันแรงดันเกินของอุปกรณ์เหล่านี้ ส่วน **corrosion** เป็นสาเหตุเด่นของอุปกรณ์โลหะ (Damper, Fittings, Conductor)
 
+### 4.8 แบบจำลอง Machine Learning สำหรับความเสี่ยงจากสภาพอากาศ
+
+โครงการนี้มีส่วนต่อยอด **Phase 8: Weather-aware ML risk model** เพื่อทำนาย `fault_to_failure_flag` จากข้อมูลอุปกรณ์ร่วมกับสรุปพยากรณ์อากาศ 72 ชั่วโมง โดยสร้างชุดข้อมูล `data/training_dataset.csv` จำนวน 40,320 ระเบียน จากการ join ข้อมูลสายส่งกับ `data/weather_aggregated.csv` และแบ่ง train/test ตามเวลา: train ถึงวันที่ 31 มีนาคม 2024 จำนวน 32,052 ระเบียน และ test หลังจากนั้นจำนวน 8,268 ระเบียน
+
+ตัวแปรเป้าหมายในส่วน ML เป็น label เชิงความน่าจะเป็นที่สร้างจากคะแนนสุขภาพอุปกรณ์และความรุนแรงของสภาพอากาศ จึงเหมาะสำหรับสาธิต workflow มากกว่าการใช้งานเชิงปฏิบัติการทันที หากมี label จริงจากระบบปฏิบัติการ ควร retrain และประเมินใหม่
+
+ผลทดสอบบน test set ที่ threshold ปรับจาก validation set:
+
+| Model | Threshold | F1 | Precision | Recall | ROC-AUC | Accuracy |
+|---|---:|---:|---:|---:|---:|---:|
+| **RandomForest** | 0.11 | 0.319 | 0.197 | **0.824** | 0.674 | 0.438 |
+| XGBoost | 0.50 | 0.355 | 0.258 | 0.571 | 0.676 | 0.670 |
+| LightGBM | 0.55 | **0.359** | **0.278** | 0.505 | **0.680** | **0.712** |
+
+**โมเดลหลักที่เลือกใช้:** RandomForest เนื่องจากโจทย์บำรุงรักษาให้ความสำคัญกับการลด missed failure มากกว่า false alarm โมเดลนี้จึงเลือก threshold ต่ำ (0.11) เพื่อให้ recall สูงสุด แม้ precision และ accuracy จะลดลง
+
+จากนั้นนำ probability ของ RandomForest มาผสมกับ RUL จาก Weibull AFT:
+
+`risk_score = 0.6 × failure_prob + 0.4 × (1 − RUL_days / max(RUL_days))`
+
+ระดับความเสี่ยงใน test set จาก `combined_risk_scores.csv` คือ Critical 14 ระเบียน, High 1,783, Medium 5,663 และ Low 808 โดย output สำหรับจัดลำดับงานบำรุงรักษาอยู่ที่ `priority_maintenance_list_forecast.csv`
+
 ---
 
 ## 5. อภิปรายผล
@@ -192,9 +214,9 @@
 
 2. **การจัดลำดับความสำคัญทรัพยากร:** Arrester และ Insulator ควรได้รับการตรวจสอบถี่กว่าและมีอะไหล่สำรองพร้อมกว่า เนื่องจากทั้งความถี่และความเร็วของการเสื่อมสภาพสูงกว่าอุปกรณ์อื่นอย่างมีนัยสำคัญ
 
-3. **ปัจจัยเชิงพื้นที่:** ความแตกต่างของภาคกลางบ่งชี้ว่ามีปัจจัยสิ่งแวดล้อม/การใช้งานเฉพาะถิ่น (เช่น มลพิษ ฟ้าผ่า ภาระโหลด) ที่ควรนำเข้าสู่แบบจำลองหลายตัวแปร (multivariate) ต่อไป
+3. **ปัจจัยเชิงพื้นที่และสภาพอากาศ:** ความแตกต่างของภาคกลางและผลจากโมเดล weather-aware ML ชี้ว่าปัจจัยสิ่งแวดล้อม/การใช้งานเฉพาะถิ่น (เช่น มลพิษ ฟ้าผ่า ภาระโหลด ลม ฝน และความกดอากาศ) ควรถูกใช้ร่วมกันในการจัดลำดับความเสี่ยง
 
-4. **ความสอดคล้องกับ Yang et al. (2022):** ผลการศึกษายืนยันว่า Weibull เป็นแบบจำลองที่ทนทานและเหมาะสมที่สุดสำหรับข้อมูลความเชื่อถือได้ของอุปกรณ์ ซึ่งสอดคล้องกับข้อสรุปหลักของงานอ้างอิง
+4. **Survival + ML ให้มุมมองต่างกัน:** Cox/AFT อธิบายผลของ covariates และ RUL ระยะยาว ส่วน ML classifier ช่วยประเมินความเสี่ยงระยะสั้นจากสภาพอากาศ เมื่อนำมารวมกันจะได้คะแนนที่เหมาะกับการจัดลำดับ maintenance priority
 
 ---
 
@@ -202,7 +224,8 @@
 
 - **ข้อมูลจำลอง (simulated):** ชุดข้อมูลถูกสร้างขึ้นพร้อม covariates ด้านสิ่งแวดล้อมและการใช้งาน ผลลัพธ์จึงเหมาะสำหรับการสาธิตระเบียบวิธีมากกว่าการตัดสินใจเชิงปฏิบัติการจริง
 - **มัธยฐานเวลาการอยู่รอดยังไม่ถึง:** เนื่องจาก censoring สูง (84.65%) จึงไม่สามารถประมาณมัธยฐานอายุการใช้งานได้โดยตรงในกรอบเวลาสังเกต ค่าประมาณระยะยาวต้องอาศัยการคาดการณ์จากแบบจำลองพาราเมตริก
-- **ยังไม่ได้ใช้ covariates ในแบบจำลอง:** การวิเคราะห์นี้เป็นแบบ univariate (แยกตามชนิดอุปกรณ์/ภูมิภาค) ยังไม่ได้รวมผลของตัวแปรร่วมเข้าในแบบจำลองความเสี่ยงโดยตรง
+- **label ของ ML เป็น label จำลอง:** `fault_to_failure_flag` ใน Phase 8 ถูกสร้างแบบ probabilistic จากสูตรความเสี่ยง ไม่ใช่เหตุการณ์จริงจากภาคสนาม จึงต้องตรวจสอบใหม่เมื่อมี operational labels
+- **ความแม่นยำของ ML ยังอยู่ระดับปานกลาง:** ROC-AUC ประมาณ 0.67–0.68 เหมาะสำหรับ screening/priority list มากกว่าการตัดสินใจอัตโนมัติ
 
 ---
 
@@ -213,8 +236,9 @@
 **ข้อเสนอแนะ:**
 1. **จัดลำดับบำรุงรักษาตามความเสี่ยง:** เพิ่มความถี่การตรวจสอบ Arrester และ Insulator; ลดความถี่สำหรับ Conductor และ Fittings เพื่อใช้ทรัพยากรอย่างคุ้มค่า
 2. **กำหนดรอบเปลี่ยนตามอายุ:** ใช้พารามิเตอร์ Weibull (λ, ρ) ประมาณช่วงเวลาที่อัตราความเสี่ยงเริ่มเร่งตัว เพื่อกำหนดรอบเปลี่ยนเชิงป้องกัน
-3. **ต่อยอดด้วยแบบจำลองหลายตัวแปร:** พัฒนา **Cox Proportional Hazards** หรือ **Accelerated Failure Time (AFT) แบบมี covariates** เพื่อวัดผลกระทบเชิงปริมาณของปัจจัยสิ่งแวดล้อม (ฟ้าผ่า มลพิษ ความชื้น) และดัชนีสุขภาพ (HI) ต่อความเสี่ยง
+3. **ใช้คะแนนรวมเพื่อจัดลำดับงาน:** ใช้ `combined_risk_scores.csv` และ `priority_maintenance_list_forecast.csv` เป็นรายการ screening โดยเน้น recall สูงของ RandomForest เพื่อลดโอกาสพลาด failure
 4. **ตรวจสอบปัจจัยเฉพาะภาคกลาง:** สืบหาสาเหตุที่ทำให้ภาคกลางแตกต่าง เพื่อมาตรการเฉพาะถิ่น
+5. **เตรียม retrain ด้วยข้อมูลจริง:** เมื่อมีข้อมูล fault/failure จริงจากระบบปฏิบัติการ ให้ retrain ML model และปรับ threshold ตามต้นทุน false alarm เทียบกับ missed failure
 
 ---
 
@@ -232,6 +256,10 @@
 | [logrank_pairwise_component.csv](outputs/tables/logrank_pairwise_component.csv) | Log-rank รายคู่อุปกรณ์ |
 | [logrank_pairwise_region.csv](outputs/tables/logrank_pairwise_region.csv) | Log-rank รายคู่ภูมิภาค |
 | [failure_mode_breakdown.csv](outputs/tables/failure_mode_breakdown.csv) | จำนวนความเสียหายตามสาเหตุ |
+| [ml_model_comparison_final.csv](outputs/tables/ml_model_comparison_final.csv) | ผลเปรียบเทียบ RF/XGBoost/LightGBM ที่ threshold จาก validation |
+| [test_predictions.csv](outputs/tables/test_predictions.csv) | probability และ prediction รายโมเดลบน test set |
+| [combined_risk_scores.csv](outputs/tables/combined_risk_scores.csv) | คะแนนความเสี่ยงรวมจาก ML probability และ AFT RUL |
+| [priority_maintenance_list_forecast.csv](outputs/tables/priority_maintenance_list_forecast.csv) | รายการจัดลำดับบำรุงรักษาพร้อมบริบทสภาพอากาศ |
 
 ### 8.2 รูป (`outputs/figures/`)
 | ไฟล์ | คำอธิบาย |
@@ -254,6 +282,10 @@
 | [model_aic_heatmap.png](outputs/figures/model_aic_heatmap.png) | Heatmap AIC รายโมเดล×อุปกรณ์ |
 | [aic_comparison_faceted.png](outputs/figures/aic_comparison_faceted.png) | เปรียบเทียบ AIC แบบ facet |
 | [delta_aic_grouped.png](outputs/figures/delta_aic_grouped.png) | ΔAIC แบบกลุ่มแท่ง |
+| [ml_roc_pr_curves.png](outputs/figures/ml_roc_pr_curves.png) | ROC และ Precision-Recall curves ของ ML models |
+| [ml_feature_importance_rf.png](outputs/figures/ml_feature_importance_rf.png) | Feature importance ของ RandomForest |
+| [ml_feature_importance_xgboost.png](outputs/figures/ml_feature_importance_xgboost.png) | Feature importance ของ XGBoost |
+| [ml_feature_importance_lightgbm.png](outputs/figures/ml_feature_importance_lightgbm.png) | Feature importance ของ LightGBM |
 
 ---
 

@@ -47,6 +47,7 @@ Goodness-of-fit: AIC, Log-Likelihood Value (LLV)
 - Language : Python 3.12 (system python3)
 - Core libs : lifelines 0.30.3, scikit-survival, pandas, numpy, matplotlib, seaborn
 - ML (Phase 8.4) : scikit-learn 1.8, xgboost 3.2, lightgbm 4.6, joblib (all tree ensembles; no SMOTE/TF)
+- ML V2 (current) : adds optuna (AUPRC hyperparameter tuning) + shap (beeswarm diagnostics)
 - Structure : src/ for modules, notebooks/ for EDA, outputs/ for figures and results, models/ for pickled models
 - macOS note : xgboost needs OpenMP. brew's libomp was unavailable, so libomp.dylib (from sklearn's bundled
   copy) is placed at /opt/homebrew/opt/libomp/lib/libomp.dylib — xgboost's hardcoded rpath. No env var needed.
@@ -216,6 +217,11 @@ simulation — see Phase 8.2 for the label formula and intercept calibration).
 - Outputs: outputs/tables/data_quality_report.md, data/train.csv (32,052 × 51), data/test.csv (8,268 × 51)
 
 ### Phase 8.4 — ML Risk Models (RF / XGBoost / LightGBM) ✓  (src/ml_models.py)
+> **⚠️ SUPERSEDED by Phase 8 V2 (Aligned 7-Day Pipeline) — see below.** Phases 8.2/8.4/8.5
+> describe the original probabilistic-label workflow (`fault_to_failure_flag` from a sigmoid draw
+> not tied to maintenance dates). The current authoritative ML workflow is `src/ml_pipeline_v2.py`,
+> which uses a real 0–7-day horizon target. Kept here for history.
+
 - `load_train_test` → `define_features` → `build_preprocessor` → train(RF/XGB/LightGBM)
   → tune thresholds (val slice) → `_metrics` → `plot_importance` → save
 - **4.1 Features = 43.** Excludes target + IDs (span_id, line_id, tower_id, **event_id** added — 5,342-level
@@ -269,6 +275,63 @@ simulation — see Phase 8.2 for the label formula and intercept calibration).
 - **`plot_roc_pr_curves`** — ROC + Precision-Recall curves for all 3 models on test, with each model's
   val-tuned operating threshold marked. → ml_roc_pr_curves.png. ROC-AUC: LightGBM 0.680, XGB 0.676, RF 0.674;
   Avg-Precision: LightGBM 0.299, XGB 0.296, RF 0.290 (PR baseline = 0.159).
+
+### Phase 8 V2 — Aligned 7-Day ML Pipeline ✓ (CURRENT / AUTHORITATIVE)
+**This replaces the probabilistic-label ML workflow above (8.2/8.4/8.5).** Latest run report:
+`ml_v2_aligned_7d_report.md` (root) + `outputs/tables/ml_v2_aligned_7d_report.md`.
+
+**V2.1 — Aligned dataset simulation ✓ (src/simulate_aligned_7d_dataset.py)**
+- Rebuilds a self-consistent dataset where the label is tied to actual maintenance dates. The original
+  `fault_to_failure_flag` was a sigmoid draw not tied to any date; V2 makes the ML problem coherent.
+- For each (span_id, component) asset: estimates degradation pressure from component lifetime assumptions,
+  current age since installation, health index, degradation trend, fault history, environmental exposure,
+  and forecast weather stress, then samples failure events calibrated to a requested positive rate.
+- Sets `maintenance_date`, `event_occurred`, `maintenance_period_days`, `fault_to_failure_flag` consistently.
+- `HORIZON_DAYS = 7`, `TARGET_POSITIVE_RATE = 0.10`, `RANDOM_STATE = 42`, `OBSERVATION_END = 2025-03-31`.
+- `COMPONENT_LIFETIMES` (min/mode/max years): Conductor 40/60/80, Damper 15/22/30, Spacer 20/30/40,
+  Insulator 30/50/80, Fittings 25/38/50, Arrester 10/15/20.
+- The 10% positive rate is a **class-balance calibration target, not a measured real-world failure rate**.
+- Outputs: data/training_dataset_aligned_7d.csv, data/transmission_line_maintenance_data_aligned_7d.csv,
+  outputs/tables/aligned_7d_dataset_summary.csv, outputs/tables/component_lifetime_assumptions.csv.
+
+**V2.2 — ML pipeline ✓ (src/ml_pipeline_v2.py)**
+- Flow: `load_source` → `validate_alignment` → `clean_for_ml` → `split_train_test` → `define_features`
+  → `build_preprocessor` → `fit_candidates` (Optuna/AUPRC) → `refit_best_models` → test predictions → report.
+- **Target = `fault_to_failure_flag = 1` only when maintenance/failure occurs within 0–7 days after
+  `forecast_date`.** `validate_alignment` asserts the target is internally consistent (positive_not_event,
+  positive_not_within_horizon, within_horizon_not_positive, forecast_after_observed_end must all be 0).
+- **Dataset:** 35,524 rows, 3,547 positive (9.98%). Time-based split at `SPLIT_CUTOFF = 2024-03-31`:
+  train 28,990 (pos 9.35%) / test 6,534 (pos 12.78%).
+- **Leakage cols dropped** (`LEAKAGE_COLS`): maintenance_date, maintenance_period_days, event_occurred,
+  failure_mode, failure_probability. **Near-zero-var dropped** (`NEAR_ZERO_VAR_COLS`): structure_encroachment,
+  encroachment_caused_trip. **Excluded from features** (`ID_OR_DATE_COLS`): span_id, line_id, tower_id,
+  event_id, installation_date, forecast_date, age_at_forecast_days.
+- **Preprocessing** — `ColumnTransformer`: StandardScaler (numeric) + OneHotEncoder(handle_unknown=ignore,
+  sparse_output=False) over 8 categoricals (`CATEGORICAL_FEATURES`: component, event_type, coastal_proximity,
+  pollution_severity, encroachment_severity, fault_type_most_common, HI_class_last, region). Fit on the
+  90% train slice only.
+- **Tuning = Optuna by validation AUPRC** (`fit_candidates`). Per-family TPESampler(seed=42); a stratified
+  10% val slice is carved from train; XGB/LightGBM early-stop (25 rounds) on val. AUPRC is threshold-
+  independent (selects model/config); the saved threshold is only the final operating point, picked by
+  `tune_threshold_f1` (F1 sweep `np.arange(0.01,0.51,0.01)` on val). `OPTUNA_TRIALS_PER_FAMILY` env var,
+  default 20 (latest report run used 10).
+- Models: RandomForest (`class_weight` tuned balanced/balanced_subsample), XGBoost
+  (`scale_pos_weight = neg/pos`, early stop), LightGBM (`class_weight="balanced"`, early stop). All
+  hyperparameters Optuna-tuned (see `_suggest_params`).
+- **Refit** (`refit_best_models`): best params refit on the full train split; XGB/LightGBM reuse their
+  early-stop `best_iteration` as `n_estimators`. **Primary model = highest test AUPRC.**
+- **Saved:** models/{rf,xgboost,lightgbm}_model_v2_aligned_7d.pkl (compress=3),
+  preprocessor_v2_aligned_7d.pkl, thresholds_v2_aligned_7d.json (RF 0.49 / XGB 0.47 / LightGBM 0.50).
+- **Tables:** ml_model_comparison_v2_aligned_7d.csv, optuna_trials_v2_aligned_7d.csv,
+  test_predictions_v2_aligned_7d.csv (span_id, component, region, event_type, forecast_date, actual +
+  prob_/pred_ per model). **Figures:** ml_v2_feature_importance_primary.png, ml_v2_precision_recall_curves.png.
+
+**V2.3 — Diagnostic plots ✓ (src/plot_ml_v2_diagnostics.py)**
+- Loads the saved preprocessor + primary (RF) model; produces presentation-grade plots with human-readable
+  feature/category labels (`FEATURE_LABELS`, `CATEGORY_LABELS`).
+- `plot_target_distribution` → ml_v2_target_distribution.png; `plot_feature_importance` (importance grouped
+  back to source feature, top 25) → ml_v2_feature_importance_hbar.png; `plot_shap_beeswarm` (TreeExplainer,
+  positive class, 1,200-row sample) → ml_v2_shap_beeswarm.png.
 
 ---
 
@@ -424,6 +487,8 @@ Conductor and Fittings: 100% Healthy — consistent with their very low event ra
 **All top-20 most urgent units are from LINE-NE2 (Northeast)** — the highest lightning flash density line in the dataset.
 
 ### ML Risk Models (Phase 8.4) — test set (8,268 rows)
+> **⚠️ SUPERSEDED — see "ML Risk Models V2 (Aligned 7-Day)" below for current results.** The numbers in
+> this 8.4/8.5 block belong to the original probabilistic-label workflow.
 
 Three tree ensembles (RF / XGBoost / LightGBM). **Final comparison — post-refit on 100% of train, evaluated on
 test @ frozen val-tuned thresholds.** Protocol: (1) threshold tuning done on a held-out 10% val slice (no test
@@ -477,6 +542,33 @@ Northeast Insulators/Arresters/Dampers — the highest-weather × most-vulnerabl
 recommended RF threshold (0.11), and the blended `combined_risk_score` + `risk_level` for one span — the
 deployment entry point (train on history, score a fresh 72-hr forecast).
 
+### ML Risk Models V2 (Aligned 7-Day) — test set (6,534 rows) — CURRENT
+
+Real 0–7-day horizon target (`fault_to_failure_flag`), aligned dataset (35,524 rows, 9.98% positive).
+Time-based split at 2024-03-31: train 28,990 (9.35% pos) / test 6,534 (12.78% pos). Three Optuna-tuned
+tree ensembles selected by validation AUPRC; refit on full train; evaluated on test at each model's
+F1-tuned operating threshold. Source: `ml_v2_aligned_7d_report.md`.
+
+**Test metrics (sorted by AUPRC):**
+
+| Model | Threshold | AUPRC | ROC-AUC | F1 | Precision | Recall | Accuracy | Alert rate |
+|---|---|---|---|---|---|---|---|---|
+| **RandomForest (primary)** | 0.49 | **0.2208** | 0.6725 | 0.2929 | 0.1823 | 0.7437 | 0.5410 | 0.521 |
+| LightGBM | 0.50 | 0.2119 | 0.6696 | 0.2917 | 0.1801 | 0.7677 | 0.5236 | 0.545 |
+| XGBoost | 0.47 | 0.2108 | 0.6715 | 0.2872 | 0.1749 | **0.8024** | 0.4910 | 0.586 |
+
+**Validation AUPRC (Optuna selection):** LightGBM 0.1443 (trial 3) > XGBoost 0.1421 (trial 5) >
+RandomForest 0.1388 (trial 7). **Primary model = RandomForest** (highest *test* AUPRC 0.2208). All three
+ROC-AUCs are modest (~0.67) — the synthetic target is noisy, top single correlate `HI_score_last` only
+reaches point-biserial r≈0.11.
+
+**Top numeric correlations with target:** HI_score_last (0.109), age_at_forecast_years (0.064),
+HI_trend_per_year (0.060), total_outage_events (0.054), transient_faults (0.049), permanent_faults (0.048),
+lightning_flash_density (0.035) — health/age/fault-history features dominate over forecast weather.
+
+**Saved artifacts:** models/{rf,xgboost,lightgbm}_model_v2_aligned_7d.pkl, preprocessor_v2_aligned_7d.pkl,
+thresholds_v2_aligned_7d.json (RF 0.49 / XGB 0.47 / LightGBM 0.50).
+
 ---
 
 ## Output Files
@@ -523,6 +615,12 @@ deployment entry point (train on history, score a fresh 72-hr forecast).
 | ml_feature_importance_xgboost.png | 8.4 | XGBoost feature importances (weather-dominated) |
 | ml_feature_importance_lightgbm.png | 8.4 | LightGBM feature importances (top splits) |
 | ml_roc_pr_curves.png | 8.5 | ROC + Precision-Recall curves, all 3 models, val-tuned thresholds marked |
+| ml_v2_target_distribution.png | 8 V2 | Aligned 7-day target class distribution (no-failure vs failure-within-7-days) |
+| ml_v2_feature_importance_primary.png | 8 V2 | Primary (RF) model feature importance, transformed features (top 25) |
+| ml_v2_feature_importance_hbar.png | 8 V2 | RF feature importance grouped to source feature, readable labels (top 25) |
+| ml_v2_shap_beeswarm.png | 8 V2 | SHAP beeswarm for primary model, positive class (1,200-row sample) |
+| ml_v2_precision_recall_curves.png | 8 V2 | Test PR curves, all 3 V2 models, AUPRC + baseline |
+| ml_v2_auc_auprc_curves.png | 8 V2 | Test ROC-AUC + AUPRC curves, all 3 V2 models |
 | failure_prob_vs_rul.png | Pres | RF failure probability vs. RUL_days scatter (presentation) |
 | risk_distribution_by_component.png | Pres | Combined risk-level distribution per component (presentation) |
 | risk_heatmap_region_event.png | Pres | Risk-score heatmap, region × event_type (presentation) |
@@ -561,3 +659,10 @@ deployment entry point (train on history, score a fresh 72-hr forecast).
 | combined_risk_scores.csv | 8.5 | Per-test-row combined risk: failure_prob + RUL → risk_score, risk_level (8,268 rows) |
 | test_predictions.csv | 8.5 | Per-test-row prob_{rf,xgboost,lightgbm} + thresholded pred_{...} + actual |
 | priority_maintenance_list_forecast.csv | 8.5 | Weather-context priority list ranked by risk_score desc (8,268 rows) |
+| ml_v2_aligned_7d_report.md | 8 V2 | Current ML run report: dataset, alignment checks, AUPRC tuning, test metrics |
+| ml_model_comparison_v2_aligned_7d.csv | 8 V2 | RF/XGB/LightGBM V2 test metrics (sorted by AUPRC) |
+| optuna_trials_v2_aligned_7d.csv | 8 V2 | Optuna trial history per model family (params, AUPRC, threshold) |
+| test_predictions_v2_aligned_7d.csv | 8 V2 | Per-test-row prob_/pred_ per model + actual + span/component/region/event context |
+| precision_recall_thresholds_v2_aligned_7d.csv | 8 V2 | Precision/recall by threshold sweep |
+| aligned_7d_dataset_summary.csv | 8 V2 | Aligned dataset generation summary |
+| component_lifetime_assumptions.csv | 8 V2 | Per-component min/mode/max lifetime years used by the simulator |
